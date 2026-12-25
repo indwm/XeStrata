@@ -151,6 +151,34 @@ inline void bf16_to_f16_inplace(uint16_t* p, int64_t n, sycl::queue& q) {
     kernels::bf16_to_f16<kernels::F16Range::clamp>(q, p, p, n);
 }
 
+// Functor structs live at namespace scope (not local inside inline functions) so SYCL's integration headers
+// resolve non-empty kernel names cleanly across translation units on MSVC-ABI targets (x86_64-pc-windows-msvc).
+struct QkRopeHeads {
+    DitOut q, k, v;
+    const float* hs;
+    int64_t hd;
+    struct Head {
+        DitOut::Row r;
+        float inv;   // v's 1 / hs, else 1
+        float operator()(int64_t d) const { return r(d) * inv; }
+        void r2(int64_t d, float& a, float& b) const {
+            r.r2(d, a, b);
+            a *= inv;
+            b *= inv;
+        }
+    };
+    Head head(int which, int64_t t, int64_t h) const {
+        return {(which == 0 ? q : which == 1 ? k : v).row(t, h * hd),
+                which == 2 && hs != nullptr ? 1.f / hs[h] : 1.f};
+    }
+};
+
+struct QkNormIn {
+    DitOut x;
+    int64_t hd;
+    auto head(int, int64_t t, int64_t h) const { return x.row(t, h * hd); }
+};
+
 // q, k and v [T][heads hd] -> FP16 [T][heads][hd]: q and k RMS-normed over the head (wq, wk; eps, 1e-6 by default)
 // and rotated in pairs by cos[t][j], sin[t][j] (tables [T][hd / 2]; null: not rotated), (j, j + n_rot / 2) with `neox`
 // (Qwen-Image's heirs: MOSS-Image, Anima) or (2j, 2j + 1) (Mage-Flow, SeedVR2), the first n_rot channels of a head (0:
@@ -161,32 +189,13 @@ inline void qk_rope16(const DitOut& q, const DitOut& k, const DitOut& v, const f
                       bool neox, uint16_t* q16, uint16_t* k16, uint16_t* v16, void* s, float eps = 1e-6f,
                       int64_t n_rot = 0) {
     if (T <= 0) return;
-    struct Heads {
-        DitOut q, k, v;
-        const float* hs;
-        int64_t hd;
-        struct Head {
-            DitOut::Row r;
-            float inv;   // v's 1 / hs, else 1
-            float operator()(int64_t d) const { return r(d) * inv; }
-            void r2(int64_t d, float& a, float& b) const {
-                r.r2(d, a, b);
-                a *= inv;
-                b *= inv;
-            }
-        };
-        Head head(int which, int64_t t, int64_t h) const {
-            return {(which == 0 ? q : which == 1 ? k : v).row(t, h * hd),
-                    which == 2 && hs != nullptr ? 1.f / hs[h] : 1.f};
-        }
-    };
     kernels::qk::Shape sh{T, heads, heads, hd};
     sh.wq = wq;
     sh.wk = wk;
     sh.neox = neox;
     sh.eps = eps;
     sh.n_rot = n_rot;
-    const Heads in{q, k, v, hs, hd};
+    const QkRopeHeads in{q, k, v, hs, hd};
     const kernels::qk::Rows16 out{q16, k16, v16, heads, heads, hd};
     if (cos != nullptr) kernels::qk::qk_norm_rope(q_of(s), sh, in, kernels::qk::Tables{cos, sin, hd / 2}, out);
     else kernels::qk::qk_norm_rope(q_of(s), sh, in, kernels::qk::NoRope{}, out);
@@ -198,17 +207,12 @@ inline void qk_rope16(const DitOut& q, const DitOut& k, const DitOut& v, const f
 inline void qk_norm16(const DitOut& x, const float* w, int64_t T, int64_t heads, int64_t hd, uint16_t* out, void* s,
                       float eps = 1e-6f) {
     if (T <= 0) return;
-    struct In {
-        DitOut x;
-        int64_t hd;
-        auto head(int, int64_t t, int64_t h) const { return x.row(t, h * hd); }
-    };
     kernels::qk::Shape sh{T, heads, 0, hd};
     sh.wq = w;
     sh.values = false;
     sh.eps = eps;
     const kernels::qk::Rows16 o{out, nullptr, nullptr, heads, 0, hd};
-    kernels::qk::qk_norm_rope(q_of(s), sh, In{x, hd}, kernels::qk::NoRope{}, o);
+    kernels::qk::qk_norm_rope(q_of(s), sh, QkNormIn{x, hd}, kernels::qk::NoRope{}, o);
 }
 
 using kernels::rows16::kSG;
