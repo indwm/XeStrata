@@ -10,7 +10,7 @@
 // would complete a banned character there (a mask row as a grammar's, src/core/grammar.cpp).
 //
 // The table, text, one entry a line:
-//   xestrata-script-table 1|2|3 <n_vocab>
+//   xestrata-script-table 1|2|3 <n_vocab>   (tokenizer vocab size; may be <= padded model n_vocab)
 //   k <id> <cp>[,<cp>...]          a token that holds banned characters (hex code points)
 //   t <id> <hex bytes>             a token that starts with a UTF-8 continuation byte, or ends in an incomplete
 //                                  character

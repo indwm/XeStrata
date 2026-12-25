@@ -68,12 +68,14 @@ std::unique_ptr<ScriptTable> read_table(const std::string& path, int n_vocab, st
     std::string line, kind;
     if (!std::getline(f, line)) { err = "script guard: " + path + " is empty"; return nullptr; }
     int version = 0;
+    int vocab = 0;
     {
         std::istringstream head(line);
         std::string magic;
-        int vocab = 0;
         head >> magic >> version >> vocab;
-        if (magic != "xestrata-script-table" || (version != 1 && version != 2 && version != 3) || vocab != n_vocab) {
+        // Accept tokenizer vocab <= padded model n_vocab (e.g. MIX1/MIX2 embed_tokens/lm_head alignment padding).
+        if (!head || magic != "xestrata-script-table" || (version != 1 && version != 2 && version != 3) ||
+            vocab <= 0 || vocab > n_vocab) {
             err = "script guard: " + path + " is not a table (version 1, 2 or 3) of this vocabulary";
             return nullptr;
         }
@@ -89,7 +91,7 @@ std::unique_ptr<ScriptTable> read_table(const std::string& path, int n_vocab, st
         if (kind == "k") {
             const long id = std::strtol(a.c_str(), &end, 10);
             std::vector<uint32_t> cps;
-            ok = !*end && id >= 0 && id < n_vocab && list_of(b, 16, cps) && !cps.empty();
+            ok = !*end && id >= 0 && id < vocab && list_of(b, 16, cps) && !cps.empty();
             if (ok) {
                 std::sort(cps.begin(), cps.end());
                 t->banned.emplace_back((int32_t) id, std::move(cps));
@@ -98,20 +100,20 @@ std::unique_ptr<ScriptTable> read_table(const std::string& path, int n_vocab, st
         } else if (kind == "t") {
             const long id = std::strtol(a.c_str(), &end, 10);
             std::string bytes;
-            ok = !*end && id >= 0 && id < n_vocab && hex_bytes(b, bytes) && !bytes.empty();
+            ok = !*end && id >= 0 && id < vocab && hex_bytes(b, bytes) && !bytes.empty();
             if (ok) t->bytes[(int32_t) id] = bytes;
         } else if (kind == "b") {
             std::string prefix;
             const unsigned long cp = std::strtoul(b.c_str(), &end, 16);
             std::vector<int32_t> ids;
             ok = !*end && hex_bytes(a, prefix) && !prefix.empty() && prefix.size() <= 3 && list_of(c, 10, ids);
-            for (int32_t id : ids) ok = ok && id >= 0 && id < n_vocab;
+            for (int32_t id : ids) ok = ok && id >= 0 && id < vocab;
             if (ok) t->after[prefix].emplace_back((uint32_t) cp, std::move(ids));
         } else if (version >= 2 && kind == "s") {
             const float val = std::strtof(a.c_str(), &end);
             std::vector<int32_t> ids;
             ok = !*end && std::isfinite(val) && list_of(b, 10, ids) && !ids.empty();
-            for (int32_t id : ids) ok = ok && id >= 0 && id < n_vocab;
+            for (int32_t id : ids) ok = ok && id >= 0 && id < vocab;
             if (ok) {
                 t->soft.reserve(t->soft.size() + ids.size());
                 for (int32_t id : ids) t->soft.emplace_back(id, val);
@@ -119,13 +121,13 @@ std::unique_ptr<ScriptTable> read_table(const std::string& path, int n_vocab, st
         } else if (version >= 2 && kind == "q") {
             const long id = std::strtol(a.c_str(), &end, 10);
             std::string bytes;
-            ok = !*end && id >= 0 && id < n_vocab && hex_bytes(b, bytes) && !bytes.empty();
+            ok = !*end && id >= 0 && id < vocab && hex_bytes(b, bytes) && !bytes.empty();
             if (ok) t->ticks[(int32_t) id] = std::move(bytes);
         } else if (version >= 3 && kind == "a") {
             const float val = std::strtof(a.c_str(), &end);
             std::vector<int32_t> ids;
             ok = !*end && std::isfinite(val) && list_of(b, 10, ids) && !ids.empty();
-            for (int32_t id : ids) ok = ok && id >= 0 && id < n_vocab;
+            for (int32_t id : ids) ok = ok && id >= 0 && id < vocab;
             if (ok) {
                 t->soft_alt.reserve(t->soft_alt.size() + ids.size());
                 for (int32_t id : ids) t->soft_alt.emplace_back(id, val);
@@ -133,7 +135,7 @@ std::unique_ptr<ScriptTable> read_table(const std::string& path, int n_vocab, st
         } else if (version >= 3 && kind == "c") {
             std::vector<int32_t> ids;
             ok = list_of(a, 10, ids) && !ids.empty();
-            for (int32_t id : ids) ok = ok && id >= 0 && id < n_vocab;
+            for (int32_t id : ids) ok = ok && id >= 0 && id < vocab;
             if (ok) {
                 t->ctx_tokens.insert(t->ctx_tokens.end(), ids.begin(), ids.end());
             }
@@ -168,6 +170,7 @@ std::unique_ptr<ScriptTable> read_table(const std::string& path, int n_vocab, st
 struct Cached {
     uintmax_t size = 0;
     std::filesystem::file_time_type time;
+    int n_vocab = 0;
     std::unique_ptr<ScriptTable> table;
 };
 
@@ -180,11 +183,12 @@ const ScriptTable* table_at(const std::string& path, int n_vocab, std::string& e
     if (ec) { err = "script guard: cannot read " + path; return nullptr; }
     std::lock_guard<std::mutex> lock(mu);
     Cached& c = cache[path];
-    if (!c.table || c.size != size || c.time != time) {
+    if (!c.table || c.size != size || c.time != time || c.n_vocab != n_vocab) {
         c.table = read_table(path, n_vocab, err);
         if (!c.table) { cache.erase(path); return nullptr; }
         c.size = size;
         c.time = time;
+        c.n_vocab = n_vocab;
     }
     return c.table.get();
 }
@@ -297,7 +301,7 @@ uint64_t ScriptGuard::alt_mask(const int32_t* window, int T) const {
                 }
             }
         }
-        if (!code && alt) mask |= (1ull << t);
+        if (!code && alt) mask |= (1ull << static_cast<unsigned>(t));
     }
     return mask;
 }
@@ -309,7 +313,7 @@ std::string ScriptGuard::step(const std::string& pending, int32_t token) const {
     const int n = (int) s.size();
     for (int back = 1; back <= 4 && back <= n; ++back) {
         const unsigned char c = (unsigned char) s[(size_t) (n - back)];
-        if ((c & 0xC0) == 0x80) continue;
+        if ((static_cast<unsigned>(c) & 0xC0u) == 0x80u) continue;
         const int need = c >= 0xF0 ? 4 : c >= 0xE0 ? 3 : c >= 0xC0 ? 2 : 1;
         return back < need ? s.substr((size_t) (n - back)) : std::string();
     }
@@ -338,7 +342,7 @@ bool ScriptGuard::fill(const int32_t* window, int T, uint32_t* rows, bool and_in
         if (!bans[(size_t) t]) continue;
         for (const auto& [cp, ids] : *bans[(size_t) t]) {
             if (std::binary_search(allow_.begin(), allow_.end(), cp)) continue;
-            for (int32_t id : ids) row[id >> 5] &= ~(1u << (id & 31));
+            for (int32_t id : ids) { const uint32_t uid = static_cast<uint32_t>(id); row[uid >> 5u] &= ~(1u << (uid & 31u)); }
         }
     }
     return true;
