@@ -2348,35 +2348,61 @@ bool MixLoader::open_and_load(const std::string& path, WeightTable& wt, NativeHe
     // 1. Check full-fit with slab = 0 first (no slab on all-resident stages).
     // 2. Otherwise reserve fixed upper bound slab_est = max_l align256(sum_e c(l,e)) without iterative shrinking.
     //    If slab_est alone does not fit, fall back to slab disabled (full CPU overflow prefill).
-    bool allow_slab = true;
-    if (all_experts_bytes <= moe_budget_total) {
-        plan_placement(moe_budget_total);
-    } else {
-        uint64_t slab_est = 0;
-        for (int64_t l = stage_lb; l < stage_le; ++l) {
-            uint64_t lsum = 0;
-            for (int64_t e = 0; e < E; ++e) {
-                lsum += static_cast<uint64_t>(experts[static_cast<size_t>((l - stage_lb) * E + e)].total_bytes);
-            }
-            slab_est = std::max(slab_est, align_up(lsum));
+    // Also measure actual driver VRAM drop across chunk allocations (HIP/WDDM/Level Zero may round large device
+    // chunks upward beyond the requested byte sum) and shrink `gpu_budget` if needed so `moe_budget_total` is honored.
+    uint64_t slab_est = 0;
+    for (int64_t l = stage_lb; l < stage_le; ++l) {
+        uint64_t lsum = 0;
+        for (int64_t e = 0; e < E; ++e) {
+            lsum += static_cast<uint64_t>(experts[static_cast<size_t>((l - stage_lb) * E + e)].total_bytes);
         }
-        if (slab_est < moe_budget_total) {
-            plan_placement(moe_budget_total - slab_est);
+        slab_est = std::max(slab_est, align_up(lsum));
+    }
+    bool allow_slab = true;
+    uint64_t gpu_budget = moe_budget_total;
+    size_t free_before_chunks = 0, total_before_chunks = 0;
+    const bool have_free_before = strata::gpu::mem_info(&free_before_chunks, &total_before_chunks);
+    for (int alloc_try = 0; alloc_try < 4; ++alloc_try) {
+        allow_slab = true;
+        if (all_experts_bytes <= gpu_budget) {
+            plan_placement(gpu_budget);
+        } else if (slab_est < gpu_budget) {
+            plan_placement(gpu_budget - slab_est);
         } else {
             allow_slab = false;
-            plan_placement(moe_budget_total);
+            plan_placement(gpu_budget);
         }
-    }
 
-    moe_vram_chunks_.resize(moe_chunk_sizes.size(), nullptr);
-    for (size_t ci = 0; ci < moe_chunk_sizes.size(); ++ci) {
-        if (moe_chunk_sizes[ci] == 0) continue;
-        if (!strata::gpu::alloc_device(&moe_vram_chunks_[ci], moe_chunk_sizes[ci])) {
-            err = std::string("mix loader: MoE VRAM chunk alloc (") +
-                  std::to_string(moe_chunk_sizes[ci] >> 20) + " MiB) failed: " + strata::gpu::last_error();
-            release_all();
-            return false;
+        moe_vram_chunks_.assign(moe_chunk_sizes.size(), nullptr);
+        for (size_t ci = 0; ci < moe_chunk_sizes.size(); ++ci) {
+            if (moe_chunk_sizes[ci] == 0) continue;
+            if (!strata::gpu::alloc_device(&moe_vram_chunks_[ci], moe_chunk_sizes[ci])) {
+                err = std::string("mix loader: MoE VRAM chunk alloc (") +
+                      std::to_string(moe_chunk_sizes[ci] >> 20) + " MiB) failed: " + strata::gpu::last_error();
+                release_all();
+                return false;
+            }
         }
+
+        if (!have_free_before || alloc_try == 3) break;
+        size_t free_after_chunks = 0, total_after_chunks = 0;
+        if (!strata::gpu::mem_info(&free_after_chunks, &total_after_chunks)) break;
+        const uint64_t actual_used = (free_before_chunks > free_after_chunks)
+            ? static_cast<uint64_t>(free_before_chunks - free_after_chunks)
+            : gpu_total;
+        const uint64_t slab_need =
+            (allow_slab && cpu_experts_ > 0 && max_layer_cpu_bytes > 0) ? align_up(max_layer_cpu_bytes) : 0u;
+        if (actual_used + slab_need <= moe_budget_total) break;
+
+        for (void* p : moe_vram_chunks_) {
+            if (p) strata::gpu::free(p);
+        }
+        moe_vram_chunks_.clear();
+        const uint64_t excess = (actual_used + slab_need) - moe_budget_total;
+        const uint64_t shrink = excess + (16ull << 20);
+        const uint64_t next_budget = (gpu_budget > shrink) ? (gpu_budget - shrink) : 0u;
+        if (next_budget >= gpu_budget) break;
+        gpu_budget = next_budget;
     }
     moe_vram_bytes_ = gpu_total;
     uint8_t* moe_cpu_base = nullptr;

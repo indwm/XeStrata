@@ -5834,6 +5834,62 @@ int main(int argc, char** argv) {
         };
         strata::kernels::onednn_dense_warm_async(shapes, {64, 512, 640, 960, 1024, 2048, 3072, 4096, 8192, 16384});
     }
+    std::string cvec_summary = "0";
+    uint64_t cvec_digest = 0;   // a session file is bound to the loaded vector (0: none)
+    bool loop_loaded_early = false;
+    bool cvec_loaded_early = false;
+    if (is_mix && auto_max_context) {
+        if (!o.loop_ckpt.empty()) {
+            if (o.batch > 0) {
+                std::fprintf(stderr, "xestrata generate: --loop-ckpt does not support --batch > 0 yet\n");
+                return 2;
+            }
+            const int passes = o.loop_passes > 0 ? o.loop_passes : 2;
+            if (passes != 1) {
+                std::string loop_sum, loop_err;
+                strata::kernels::flash_loop::set_coda(o.loop_coda);
+                if (!strata::kernels::flash_loop::load(o.loop_ckpt, passes, o.loop_cd_omega, g.n_layers, g.n_embd, g.hc,
+                                                       loop_sum, loop_err, o.loop_cd_thinking, o.loop_cd_think_start,
+                                                       o.loop_cd_think_end)) {
+                    std::fprintf(stderr, "xestrata generate: %s\n", loop_err.c_str());
+                    return 2;
+                }
+                std::fprintf(stderr, "xestrata generate: loop adapter loaded (%s) from %s\n", loop_sum.c_str(),
+                             o.loop_ckpt.c_str());
+                loop_loaded_early = true;
+            }
+        }
+        if (!o.cvec_files.empty()) {
+            std::vector<std::string> model_paths;
+            if (!o.native_preset.empty()) model_paths.push_back(o.native_preset);
+            if (!o.native_head_gguf.empty()) model_paths.push_back(o.native_head_gguf);
+            for (const std::string& p : o.native_dense_gguf) model_paths.push_back(p);
+            if (!o.pack.empty()) model_paths.push_back(o.pack);
+            const std::string gguf_path = !o.native_preset.empty()
+                                              ? o.native_preset
+                                              : (!o.native_head_gguf.empty()
+                                                     ? o.native_head_gguf
+                                                     : (!o.native_dense_gguf.empty() ? o.native_dense_gguf.front() : ""));
+            std::string skip_reason;
+            if (strata::core::should_skip_cvec_for_uncensored_model(model_paths, gguf_path, skip_reason)) {
+                std::fprintf(stderr,
+                             "xestrata generate: warning: skipping control vector(s) to prevent double application on "
+                             "already-uncensored weights (%s); cvec disabled (cvec=0). Set XESTRATA_CVEC_ALLOW_DOUBLE=1 to "
+                             "override\n",
+                             skip_reason.c_str());
+                o.cvec_files.clear();
+                cvec_summary = "0";
+                cvec_digest = 0;
+            } else {
+                std::string ce;
+                if (!load_control_vectors(o, g, cvec_summary, cvec_digest, ce)) {
+                    std::fprintf(stderr, "xestrata generate: control vector: %s\n", ce.c_str());
+                    return 2;
+                }
+            }
+            cvec_loaded_early = true;
+        }
+    }
     if (is_mix) {
         size_t free_b = 0, total_b = 0;
         strata::gpu::mem_info(&free_b, &total_b);
@@ -5849,8 +5905,12 @@ int main(int argc, char** argv) {
         // Keep headroom for runtime/AuxIqrScratch (2-stage dense INT8/oneDNN dequant scratch ~32 MiB) and Verifier
         // window buffers (~32 MiB) so neither prefill chunk nor AuxIqrScratch starves on 4-16 GB GPUs.
         const bool is_hip_mix = strata::core::Runtime::get().device().get_backend() == sycl::backend::ext_oneapi_hip;
+        const uint64_t auto_vmm_pad =
+            auto_max_context
+                ? ((96ull << 20) + (o.vision ? (uint64_t) (auto_cap_cells + 64) * 12ull : 0ull))
+                : 0ull;
         const uint64_t base_res =
-            o.vram_reserve_given
+            (o.vram_reserve_given || auto_max_context)
                 ? ((uint64_t) std::max(0, o.vram_reserve_mib) << 20)
                 : ((uint64_t) std::min(std::max(192, o.vram_reserve_mib), 192) << 20);
         auto kv_cell_per_head = [&]() -> uint64_t {
@@ -6005,7 +6065,7 @@ int main(int argc, char** argv) {
             if (auto_max_context) {
                 const uint64_t sess_16k =
                     strata::core::session_bytes(g, std::min<int64_t>(auto_cap_cells, 16384), K, 0, hi0);
-                const uint64_t res_16k = base_res + sess_16k + tw_vram + tw_stage_est + pf_est + kv_stage_est + draft_est;
+                const uint64_t res_16k = base_res + auto_vmm_pad + sess_16k + tw_vram + tw_stage_est + pf_est + kv_stage_est + draft_est;
                 const bool all_fit_16k = have_cur
                     ? ((cur_free_b > res_16k) && (all_experts_bytes <= cur_free_b - res_16k))
                     : ((free_b > res_16k) && (fixed_used + all_experts_bytes <= free_b - res_16k));
@@ -6019,7 +6079,7 @@ int main(int argc, char** argv) {
                 sess_est = strata::core::session_bytes(g, o.max_context, K, 0, hi0);
             }
             const uint64_t tight_res =
-                base_res + sess_est + tw_vram + tw_stage_est + pf_est + kv_stage_est + draft_est;
+                base_res + auto_vmm_pad + sess_est + tw_vram + tw_stage_est + pf_est + kv_stage_est + draft_est;
             if (have_cur) {
                 const bool fits_all_gpu = (cur_free_b > tight_res) && (all_experts_bytes <= cur_free_b - tight_res);
                 // When overflowing to hybrid, keep extra headroom for Verifier/BLAS/runtime allocations and elastic K/V
@@ -6036,7 +6096,8 @@ int main(int argc, char** argv) {
             const uint64_t reserve_b = tight_res + hybrid_pad;
             return free_b > reserve_b ? (free_b - reserve_b) : 0u;
         };
-        const uint64_t init_budget = free_b > (base_res + pf_est + draft_est) ? (free_b - base_res - pf_est - draft_est) : 0u;
+        const uint64_t init_res = base_res + auto_vmm_pad + pf_est + draft_est;
+        const uint64_t init_budget = free_b > init_res ? (free_b - init_res) : 0u;
         strata::core::MixStageRange st0_range;
         if (multi_gpu && !split_at.empty()) {
             st0_range.layer_lo = 0;
@@ -6131,7 +6192,7 @@ int main(int argc, char** argv) {
         o.llkv_path.clear();
     }
     // Looped Flash-Next adapter: loaded before any session sizing (session_bytes counts the extra per-pass slots).
-    if (!o.loop_ckpt.empty()) {
+    if (!loop_loaded_early && !o.loop_ckpt.empty()) {
         if (o.batch > 0) {
             std::fprintf(stderr, "xestrata generate: --loop-ckpt does not support --batch > 0 yet\n");
             return 2;
@@ -6173,9 +6234,7 @@ int main(int argc, char** argv) {
     }
     // RoPE configuration was resolved before MIX1 / Twindex loading above.
     // before session_init: every graph captured from here on has the vector's kernels where it applies
-    std::string cvec_summary = "0";
-    uint64_t cvec_digest = 0;   // a session file is bound to the loaded vector (0: none)
-    if (!o.cvec_files.empty()) {
+    if (!cvec_loaded_early && !o.cvec_files.empty()) {
         std::vector<std::string> model_paths;
         if (!o.native_preset.empty()) model_paths.push_back(o.native_preset);
         if (!o.native_head_gguf.empty()) model_paths.push_back(o.native_head_gguf);
@@ -6206,11 +6265,19 @@ int main(int argc, char** argv) {
     }
     auto stage_lo = [&](size_t i) { return split_at[i]; };
     auto stage_hi = [&](size_t i) { return i + 1 < split_at.size() ? split_at[i + 1] : g.n_layers; };
-    auto estimate_later_vram = [&](bool* head_ok) -> uint64_t {
+    auto estimate_later_vram = [&](bool* head_ok, int64_t pf_chunk_override = -1) -> uint64_t {
         if (head_ok != nullptr) *head_ok = true;
         uint64_t later = (uint64_t) std::max(0, o.vram_reserve_mib) << 20;
-        if (o.prefill_chunk > 0 && (is_mix || o.no_prefill_borrow || o.expert_profile.empty() || o.expert_cache == 0))
-            later += (uint64_t) (160 + std::min<int64_t>(o.prefill_chunk, 2048) * 680 / 1024) << 20;
+        const int64_t pf_ch = pf_chunk_override >= 0 ? pf_chunk_override : o.prefill_chunk;
+        if (pf_ch > 0 && (is_mix || o.no_prefill_borrow || o.expert_profile.empty() || o.expert_cache == 0)) {
+            const int64_t clamped = std::min<int64_t>(pf_ch, 2048);
+            if (is_mix) {
+                const int64_t mix_est_ctx = auto_max_context ? auto_cap_cells : o.max_context;
+                later += strata::prefill::Prefill::bytes_needed_mix_est(g, mix_est_ctx, clamped);
+            } else {
+                later += (uint64_t) (160 + clamped * 680 / 1024) << 20;
+            }
+        }
         if (!o.native_head_gguf.empty() && !multi_gpu) {
             try {
                 const auto hm = strata::GgufModel::open(o.native_head_gguf);
@@ -6244,7 +6311,7 @@ int main(int argc, char** argv) {
             kv_res_decided = true;
         }
         size_t auto_fb = 0, auto_tb = 0;
-        if (!strata::gpu::mem_info(&auto_fb, &auto_tb) || auto_fb == 0) {
+        if (!strata::gpu::mem_info(&auto_fb, &auto_tb)) {
             std::fprintf(stderr, "xestrata generate: --max-context auto: cannot query free VRAM\n");
             return 1;
         }
@@ -6290,12 +6357,23 @@ int main(int argc, char** argv) {
                          (long long) o.max_context, (long long) auto_cap_cells,
                          (double) fit.need / 1073741824.0, (double) kv_room / 1073741824.0);
         } else {
-            const auto fit = strata::core::context_that_fits(auto_cap_cells, kv_room, full_sess_bytes);
+            uint64_t used_later = later_b;
+            auto fit = strata::core::context_that_fits(auto_cap_cells, kv_room, full_sess_bytes);
+            if (is_mix && o.prefill_chunk > 256 && fit.cells < 4096) {
+                const uint64_t min_later = estimate_later_vram(nullptr, 256) + vmm_pad;
+                const uint64_t min_kv_room = eff_free > min_later ? (eff_free - min_later) : 0ull;
+                const auto fit2 = strata::core::context_that_fits(auto_cap_cells, min_kv_room, full_sess_bytes);
+                if (fit2.cells > fit.cells) {
+                    fit = fit2;
+                    kv_room = min_kv_room;
+                    used_later = min_later;
+                }
+            }
             if (fit.cells <= 0) {
                 std::fprintf(stderr,
                              "xestrata generate: --max-context auto: not enough free VRAM for even 1024 tokens "
                              "(%.2f GiB free, %.2f GiB reserved for runtime/head)\n",
-                             (double) eff_free / 1073741824.0, (double) later_b / 1073741824.0);
+                             (double) eff_free / 1073741824.0, (double) used_later / 1073741824.0);
                 return 1;
             }
             o.max_context = fit.cells;
