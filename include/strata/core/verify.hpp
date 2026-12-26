@@ -848,6 +848,7 @@ private:
     bool captured_last_ = false;
     size_t graph_bytes_max_ = 0;   ///< the most VRAM a window's capture and first run have taken
     size_t graph_free0_ = 0;       ///< the VRAM free before the capture of the window run() is running, else 0
+    size_t pooled_graph_bytes_ = 0; ///< VRAM held in backend pool from evicted window graphs not reflected in mem_info
     strata::gpu::Graph* commit_exec_ = nullptr;
     // set_gdn_defer: the commit graph that stashes the GDN rows instead of writing the state, the pending rows
     // (layout of h_L_ / gate_L_ / beta_L_) and their count, which every window graph reads and clears

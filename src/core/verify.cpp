@@ -3158,7 +3158,7 @@ bool Verifier::window_fits(int T) const {
         return true;
     size_t free_b = 0, total_b = 0;
     if (!strata::gpu::mem_info(&free_b, &total_b)) return true;
-    return free_b >= graph_bytes_max_ / 2 * 3 + ((size_t) 64 << 20);
+    return free_b + pooled_graph_bytes_ >= graph_bytes_max_ / 2 * 3 + ((size_t) 64 << 20);
 }
 
 int Verifier::snap_tight_window(int T, int max_avail) const {
@@ -3205,6 +3205,7 @@ bool Verifier::drop_window_graphs(int& dropped, std::string& err) {
         exec_tw_[t] = -1;
         exec_res_tw_[t] = -1;
     }
+    pooled_graph_bytes_ = 0;
     return true;
 }
 
@@ -3248,6 +3249,7 @@ void Verifier::drop_all_graphs() {
             if (kv.second) strata::gpu::graph_destroy(kv.second);
         m->clear();
     }
+    pooled_graph_bytes_ = 0;
 }
 
 bool Verifier::drain_and_drop_graphs(std::string& err) {
@@ -3309,6 +3311,8 @@ bool Verifier::evict_window_graph(int keep_t, bool& evicted, std::string& err, b
         err = "verify: synchronizing before window graph eviction failed";
         return false;
     }
+    size_t free_before = 0, total_ev = 0;
+    const bool have_before = graph_bytes_max_ > 0 && strata::gpu::mem_info(&free_before, &total_ev);
     if (exec_[victim] != nullptr) {
         strata::gpu::graph_destroy(exec_[victim]);
         exec_[victim] = nullptr;
@@ -3321,6 +3325,14 @@ bool Verifier::evict_window_graph(int keep_t, bool& evicted, std::string& err, b
         exec_res_[victim] = nullptr;
     }
     exec_res_tw_[victim] = -1;
+    if (have_before) {
+        size_t free_after = 0;
+        if (strata::gpu::mem_info(&free_after, &total_ev)) {
+            const size_t reclaimed = free_after > free_before ? (free_after - free_before) : 0;
+            if (reclaimed < graph_bytes_max_)
+                pooled_graph_bytes_ += (graph_bytes_max_ - reclaimed);
+        }
+    }
     evicted = true;
     return true;
 }
@@ -3648,6 +3660,7 @@ bool Verifier::capture(int T, std::string& err) {
         }
         for (auto* e : segs_[T]) strata::gpu::graph_destroy(e);
         segs_[T].clear();
+        pooled_graph_bytes_ = 0;
         const std::string cap_err = std::string("verify: end capture: ") + strata::gpu::last_error();
         // #3702: free another window size's graph and retry once per evicted victim
         bool evicted = false;
@@ -3698,12 +3711,15 @@ bool Verifier::capture_res(int T, std::string& err) {
                 std::fprintf(stderr, "xestrata verify: no VRAM for the %d-token resident window graph: freed the graphs "
                                      "of %d other window sizes\n", T, freed_sizes);
             }
+            if (pooled_graph_bytes_ > 0 && graph_bytes_max_ > 0)
+                pooled_graph_bytes_ -= std::min(pooled_graph_bytes_, graph_bytes_max_);
             exec_res_tw_[T] = use_tw_ ? int8_t{1} : (qsa_below_bound_ ? int8_t{2} : (qsa_slm_bound_ ? int8_t{3} : int8_t{0}));
             const bool synced = strata::gpu::stream_sync(cs_);
             std::fprintf(stderr, "xestrata verify: captured the %d-token window with every expert resident (sync %s)\n", T,
                          synced ? "ok" : strata::gpu::last_error());
             return true;
         }
+        pooled_graph_bytes_ = 0;
         const std::string cap_err = std::string("verify: end capture: ") + strata::gpu::last_error();
         bool evicted = false;
         std::string eerr;
@@ -3861,6 +3877,7 @@ void Verifier::switch_to_eager(const char* stage, const std::string& reason) {
     res_branch_ = false;
     fetch_branch_ = false;
     graph_free0_ = 0;
+    pooled_graph_bytes_ = 0;
     if (cs_ != nullptr) (void) strata::gpu::stream_sync(cs_);
     for (int t = 1; t <= strata::kernels::kWindowMaxT; ++t) {
         if (exec_[t] != nullptr) {
@@ -4396,6 +4413,8 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
             const size_t delta = std::min<size_t>(graph_free0_ - free1, (size_t) 128 << 20);
             graph_bytes_max_ = std::max(graph_bytes_max_, delta);
         }
+        if (pooled_graph_bytes_ > 0 && graph_bytes_max_ > 0)
+            pooled_graph_bytes_ -= std::min(pooled_graph_bytes_, graph_bytes_max_);
         graph_free0_ = 0;
     }
     ++windows;

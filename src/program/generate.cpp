@@ -8245,6 +8245,7 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "xestrata generate: --pipeline-windows %d: %lld MiB of CUDA0 kept out of the expert cache "
                              "(the second verifier%s)\n", o.pipeline_windows, (long long) (pipe_first >> 20),
                      o.pipeline_windows >= 2 ? ", the GDN snapshots" : "");
+    int64_t post_cache_extra = 0;
     if (o.expert_cache < 0) {
         size_t free_b = 0, total_b = 0;
         // The batched prompt path's chunk buffers are allocated later, so reserve room for them here.
@@ -8295,8 +8296,8 @@ int main(int argc, char** argv) {
                     ? (int64_t) std::max<uint64_t>(0, strata::core::qsa_kv_elastic_full_bytes() -
                                                       strata::core::qsa_kv_elastic_mapped_bytes())
                     : 0;
-            reserve = (((int64_t) o.vram_reserve_mib + prefill_mib) << 20) + mtp_bind + pipe_first + lat_rings +
-                      kv_fresh_reserve;
+            post_cache_extra = (prefill_mib << 20) + mtp_bind + lat_rings + kv_fresh_reserve;
+            reserve = ((int64_t) o.vram_reserve_mib << 20) + pipe_first + post_cache_extra;
             // Not rounded: free VRAM moves the cache by a slot or two between starts, and with it the last bits of
             // the output (the 2026-10-02-new-machine record), but rounding to 64 slots cost the RTX 4070 3-4% of its
             // decode.  Runs that must give the same tokens fix the size with --expert-cache N.
@@ -8311,7 +8312,8 @@ int main(int argc, char** argv) {
                         ? (int64_t) df2.deferred_codebook_bytes(df2_vocab, native_head.loaded() ? &native_head : nullptr)
                         : 0;
                 slots = std::min<int64_t>(slots, ((int64_t) free_b - blas_bytes - over_b -
-                                                  (((int64_t) o.vram_reserve_mib << 20) + pipe_first + df2_cb_def)) / blob);
+                                                  (((int64_t) o.vram_reserve_mib << 20) + pipe_first +
+                                                   std::max<int64_t>(df2_cb_def, post_cache_extra))) / blob);
             }
             if (!profile.empty()) slots = std::min<int64_t>(slots, (int64_t) profile.size());
         };
@@ -8639,7 +8641,8 @@ int main(int argc, char** argv) {
         const auto& lay = strata::kernels::cpu::expert_layout();
         const int asked = o.expert_cache;
         const uint64_t budget = (uint64_t) asked * lay.max_blob;
-        const size_t keep_free = ((size_t) o.vram_reserve_mib << 20) + (size_t) pipe_first + df2_deferred_cb;
+        const size_t keep_free = ((size_t) o.vram_reserve_mib << 20) + (size_t) pipe_first +
+                                 std::max<size_t>(df2_deferred_cb, (size_t) post_cache_extra);
         const size_t free_room = free_b > keep_free ? free_b - keep_free : 0;
         const uint64_t cap = std::min<uint64_t>(budget, (uint64_t) free_room);
         uint64_t sum = 0;
@@ -8663,7 +8666,8 @@ int main(int argc, char** argv) {
         const auto& lay = strata::kernels::cpu::expert_layout();
         const uint64_t budget = (uint64_t) o.expert_cache * lay.max_blob;   // what the uniform sizing granted
         uint64_t used = 0;
-        const size_t keep_free = ((size_t) o.vram_reserve_mib << 20) + (size_t) pipe_first + df2_deferred_cb;
+        const size_t keep_free = ((size_t) o.vram_reserve_mib << 20) + (size_t) pipe_first +
+                                 std::max<size_t>(df2_deferred_cb, (size_t) post_cache_extra);
         size_t free_room = free_b > keep_free ? free_b - keep_free : 0;
         uint64_t cap = std::min<uint64_t>(budget, (uint64_t) free_room);
         for (const auto& pr : profile) {
@@ -8779,7 +8783,8 @@ int main(int argc, char** argv) {
                 int64_t from = cache_bytes() / 4 * 3;
                 size_t fb = 0, tb = 0;
                 if (strata::gpu::mem_info(&fb, &tb))   // the reserve's floor: the loop's own check has the exact one
-                    from = std::min<int64_t>(from, (int64_t) fb - (((int64_t) o.vram_reserve_mib << 20) + (64ll << 20)));
+                    from = std::min<int64_t>(from, (int64_t) fb - (((int64_t) o.vram_reserve_mib << 20) + pipe_first +
+                                                                   post_cache_extra + (64ll << 20)));
                 if (auto_cache && failed < 8 && shrink_to(from)) {
                     ++failed;
                     std::fprintf(stderr, "xestrata generate: %s; trying a smaller expert cache: %d slots\n", err.c_str(),
@@ -8794,14 +8799,15 @@ int main(int argc, char** argv) {
             strata::gpu::device_sync();
             size_t free_b = 0, total_b = 0;
             strata::gpu::mem_info(&free_b, &total_b);
-            const int64_t want = ((int64_t) o.vram_reserve_mib << 20) + pipe_first;
+            const int64_t want = ((int64_t) o.vram_reserve_mib << 20) + pipe_first + post_cache_extra;
             if ((int64_t) free_b >= want - (64ll << 20)) break;
             // short by (want - free); a figure of 0 only says "at least", so then give back a quarter as well
             int64_t give = want - (int64_t) free_b + (64ll << 20);
             if (free_b < ((size_t) 16 << 20)) give = std::max<int64_t>(give, xcache.bytes() / 4);
             const int64_t keep_bytes = xcache.bytes() - give;
-            std::fprintf(stderr, "xestrata generate: only %lld MiB free once the slots are written (reserve %d MiB); "
-                                 "shrinking the expert cache\n", (long long) (free_b >> 20), o.vram_reserve_mib);
+            std::fprintf(stderr, "xestrata generate: only %lld MiB free once the slots are written (reserve %d MiB + %lld MiB post-cache); "
+                                 "shrinking the expert cache\n", (long long) (free_b >> 20), o.vram_reserve_mib,
+                         (long long) (post_cache_extra >> 20));
             xcache.close();
             if (!shrink_to(keep_bytes)) break;
         }
